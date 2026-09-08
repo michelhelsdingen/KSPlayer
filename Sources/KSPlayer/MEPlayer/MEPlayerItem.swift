@@ -274,6 +274,7 @@ extension MEPlayerItem {
         recordLock.lock()
         defer { recordLock.unlock() }
         stopRecord()
+        streamMapping.removeAll()
         recordWaitingForVideoKeyframe = false
         let filename = url.isFileURL ? url.path : url.absoluteString
         var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
@@ -289,6 +290,14 @@ extension MEPlayerItem {
             if let inputStream = formatCtx.pointee.streams[i] {
                 let codecType = inputStream.pointee.codecpar.pointee.codec_type
                 if [AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_SUBTITLE].contains(codecType) {
+                    let outputCodecID = codecType == AVMEDIA_TYPE_SUBTITLE && (formatName == "mp4" || formatName == "mov")
+                        ? AV_CODEC_ID_MOV_TEXT : inputStream.pointee.codecpar.pointee.codec_id
+                    // Djoeycam levert pcm_mulaw: daarmee faalt de MP4-header volledig.
+                    // De andere 24 camera's leveren AAC. Laat FFmpeg de containersteun
+                    // bepalen, zodat ongeschikte audio de video-opname niet blokkeert.
+                    guard avformat_query_codec(outputFormatCtx.pointee.oformat, outputCodecID, FF_COMPLIANCE_NORMAL) > 0 else {
+                        continue
+                    }
                     if codecType == AVMEDIA_TYPE_AUDIO {
                         if let audioIndex {
                             streamMapping[i] = audioIndex
@@ -311,9 +320,7 @@ extension MEPlayerItem {
                         streamMapping[i] = index
                         index += 1
                         avcodec_parameters_copy(outStream.pointee.codecpar, inputStream.pointee.codecpar)
-                        if codecType == AVMEDIA_TYPE_SUBTITLE, formatName == "mp4" || formatName == "mov" {
-                            outStream.pointee.codecpar.pointee.codec_id = AV_CODEC_ID_MOV_TEXT
-                        }
+                        outStream.pointee.codecpar.pointee.codec_id = outputCodecID
                         if inputStream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_HEVC {
                             outStream.pointee.codecpar.pointee.codec_tag = CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian
                         } else {
