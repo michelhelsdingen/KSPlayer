@@ -22,6 +22,7 @@ public final class MEPlayerItem: Sendable {
     private var streamMapping = [Int: Int]()
     private let recordLock = NSRecursiveLock()
     private var recordWaitingForVideoKeyframe = false
+    private var recordTimestampOffset: (timestamp: Int64, timeBase: AVRational)?
     private var openOperation: BlockOperation?
     private var readOperation: BlockOperation?
     private var closeOperation: BlockOperation?
@@ -276,6 +277,7 @@ extension MEPlayerItem {
         stopRecord()
         streamMapping.removeAll()
         recordWaitingForVideoKeyframe = false
+        recordTimestampOffset = nil
         let filename = url.isFileURL ? url.path : url.absoluteString
         var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
         guard let outputFormatCtx, let formatCtx else {
@@ -563,6 +565,33 @@ extension MEPlayerItem {
                     if !recordWaitingForVideoKeyframe {
                         av_packet_ref(outputPacket, corePacket)
                         outputPacket.pointee.stream_index = Int32(outputIndex)
+                        // Gemeten iPhone-opnames: Foto's toont geen miniatuur als de
+                        // starttijd voorbij de duur ligt, ook wanneer er beeld is.
+                        // Bestand   start_time   duur     Foto's
+                        // IMG_3409  30,9 s       4,3 s    onbruikbaar
+                        // IMG_3411   3,7 s       2,3 s    onbruikbaar
+                        // IMG_3412  10,0 s       0,98 s   onbruikbaar
+                        // IMG_3410   6,4 s       7,3 s    werkt
+                        // IMG_3414   3,8 s       5,03 s   werkt
+                        // Eén gedeeld beginpunt bewaart de synchronisatie tussen streams
+                        // en het verschil tussen PTS en DTS, ook bij verschillende tijdbases.
+                        // Int64.min is AV_NOPTS_VALUE en blijft ongewijzigd.
+                        if recordTimestampOffset == nil {
+                            let timestamps = [outputPacket.pointee.pts, outputPacket.pointee.dts]
+                                .filter { $0 != Int64.min }
+                            if let timestamp = timestamps.min() {
+                                recordTimestampOffset = (timestamp, inputTb)
+                            }
+                        }
+                        if let recordTimestampOffset {
+                            let offset = av_rescale_q(recordTimestampOffset.timestamp, recordTimestampOffset.timeBase, inputTb)
+                            if outputPacket.pointee.pts != Int64.min {
+                                outputPacket.pointee.pts = max(0, outputPacket.pointee.pts - offset)
+                            }
+                            if outputPacket.pointee.dts != Int64.min {
+                                outputPacket.pointee.dts = max(0, outputPacket.pointee.dts - offset)
+                            }
+                        }
                         av_packet_rescale_ts(outputPacket, inputTb, outputTb)
                         outputPacket.pointee.pos = -1
                         let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
