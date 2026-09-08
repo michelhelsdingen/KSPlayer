@@ -20,6 +20,8 @@ public final class MEPlayerItem: Sendable {
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
+    private let recordLock = NSRecursiveLock()
+    private var recordWaitingForVideoKeyframe = false
     private var openOperation: BlockOperation?
     private var readOperation: BlockOperation?
     private var closeOperation: BlockOperation?
@@ -269,7 +271,10 @@ extension MEPlayerItem {
     }
 
     func startRecord(url: URL) {
+        recordLock.lock()
+        defer { recordLock.unlock() }
         stopRecord()
+        recordWaitingForVideoKeyframe = false
         let filename = url.isFileURL ? url.path : url.absoluteString
         var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
         guard let outputFormatCtx, let formatCtx else {
@@ -300,6 +305,9 @@ extension MEPlayerItem {
                         }
                     }
                     if let outStream = avformat_new_stream(outputFormatCtx, nil) {
+                        if codecType == AVMEDIA_TYPE_VIDEO {
+                            recordWaitingForVideoKeyframe = true
+                        }
                         streamMapping[i] = index
                         index += 1
                         avcodec_parameters_copy(outStream.pointee.codecpar, inputStream.pointee.codecpar)
@@ -528,6 +536,7 @@ extension MEPlayerItem {
             return 0
         }
         if readResult == 0 {
+            recordLock.lock()
             if let outputFormatCtx, let formatCtx {
                 let index = Int(corePacket.pointee.stream_index)
                 if let outputIndex = streamMapping[index],
@@ -535,16 +544,28 @@ extension MEPlayerItem {
                    let outputTb = outputFormatCtx.pointee.streams[outputIndex]?.pointee.time_base,
                    let outputPacket
                 {
-                    av_packet_ref(outputPacket, corePacket)
-                    outputPacket.pointee.stream_index = Int32(outputIndex)
-                    av_packet_rescale_ts(outputPacket, inputTb, outputTb)
-                    outputPacket.pointee.pos = -1
-                    let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
-                    if ret < 0 {
-                        KSLog("can not av_interleaved_write_frame")
+                    // IMG_3409: 4,3 s, 0 keyframes en 0 decodeerbare frames; IMG_3410:
+                    // 7,3 s, 1 keyframe en 110 frames. Veranda heeft een interval van 4,7 s,
+                    // Chillroom van 5,0 s. Wacht ook met audio tot het eerste video-keyframe.
+                    if recordWaitingForVideoKeyframe,
+                       formatCtx.pointee.streams[index]?.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_VIDEO,
+                       corePacket.pointee.flags & AV_PKT_FLAG_KEY != 0
+                    {
+                        recordWaitingForVideoKeyframe = false
+                    }
+                    if !recordWaitingForVideoKeyframe {
+                        av_packet_ref(outputPacket, corePacket)
+                        outputPacket.pointee.stream_index = Int32(outputIndex)
+                        av_packet_rescale_ts(outputPacket, inputTb, outputTb)
+                        outputPacket.pointee.pos = -1
+                        let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
+                        if ret < 0 {
+                            KSLog("can not av_interleaved_write_frame")
+                        }
                     }
                 }
             }
+            recordLock.unlock()
             if corePacket.pointee.size <= 0 {
                 return 0
             }
@@ -668,6 +689,9 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     func stopRecord() {
+        // Bescherm de keyframe-status en pointers samen tegen gelijktijdig lezen en stoppen.
+        recordLock.lock()
+        defer { recordLock.unlock() }
         // Nil out shared pointers first so the read thread's
         // `if let outputFormatCtx` guard fails immediately and stops
         // calling av_interleaved_write_frame. Then safely write trailer.
