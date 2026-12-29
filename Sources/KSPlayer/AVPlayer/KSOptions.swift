@@ -50,6 +50,9 @@ open class KSOptions {
     public var codecLowDelay = false
     public var startPlayTime: TimeInterval = 0
     public var startPlayRate: Float = 1.0
+    /// Onthoudt alles sinds het laatste keyframe, zodat een opname meteen beeld heeft en niet
+    /// hoeft te wachten. Kost geheugen (hooguit 32 MB per speler), dus alleen waar je kunt opnemen.
+    public var recordFromLastKeyframe = false
     public var registerRemoteControll: Bool = true // 默认支持来自系统控制中心的控制
     public var referer: String? {
         didSet {

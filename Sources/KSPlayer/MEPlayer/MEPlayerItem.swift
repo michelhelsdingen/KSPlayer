@@ -21,7 +21,12 @@ public final class MEPlayerItem: Sendable {
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
     private var streamMapping = [Int: Int]()
     private let recordLock = NSRecursiveLock()
-    private var recordWaitingForVideoKeyframe = false
+    /// Opname is gevraagd, maar het bestand kan pas open bij het eerste volledige beeld.
+    private var pendingRecordURL: URL?
+    /// Alles vanaf het laatste video-keyframe, alleen met `options.recordFromLastKeyframe`.
+    private var recordBacklog = [UnsafeMutablePointer<AVPacket>]()
+    private var recordBacklogSize = 0
+    private static let maxRecordBacklogSize = 32 * 1024 * 1024
     private var recordTimestampOffset: (timestamp: Int64, timeBase: AVRational)?
     private var openOperation: BlockOperation?
     private var readOperation: BlockOperation?
@@ -275,18 +280,33 @@ extension MEPlayerItem {
         recordLock.lock()
         defer { recordLock.unlock() }
         stopRecord()
+        guard state != .closed else { return }
+        // De app kan al laten zien wat er sinds het laatste keyframe gebeurde, dus een opname
+        // van een seconde heeft dan ook beeld. Anders wacht het bestand op het volgende keyframe.
+        if let keyframe = recordBacklog.first, openRecord(url: url, keyframe: keyframe) {
+            recordBacklog.forEach { writeRecord(packet: $0) }
+        } else {
+            pendingRecordURL = url
+        }
+    }
+
+    /// Maakt het bestand en schrijft de kop. `keyframe` vult aan wat bij het openen van de stream
+    /// nog niet bekend was. Alleen aanroepen met `recordLock`.
+    private func openRecord(url: URL, keyframe: UnsafeMutablePointer<AVPacket>) -> Bool {
         streamMapping.removeAll()
-        recordWaitingForVideoKeyframe = false
         recordTimestampOffset = nil
+        guard let formatCtx else { return false }
         let filename = url.isFileURL ? url.path : url.absoluteString
         var ret = avformat_alloc_output_context2(&outputFormatCtx, nil, nil, filename)
-        guard let outputFormatCtx, let formatCtx else {
+        guard let outputFormatCtx else {
             KSLog(NSError(errorCode: .formatOutputCreate, avErrorCode: ret))
-            return
+            return false
         }
         var index = 0
         var audioIndex: Int?
         var videoIndex: Int?
+        var otherVideoStreams = [Int]()
+        let keyframeStream = isVideoKeyframe(keyframe) ? Int(keyframe.pointee.stream_index) : nil
         let formatName = outputFormatCtx.pointee.oformat.pointee.name.flatMap { String(cString: $0) }
         for i in 0 ..< Int(formatCtx.pointee.nb_streams) {
             if let inputStream = formatCtx.pointee.streams[i] {
@@ -298,6 +318,14 @@ extension MEPlayerItem {
                     // De andere 24 camera's leveren AAC. Laat FFmpeg de containersteun
                     // bepalen, zodat ongeschikte audio de video-opname niet blokkeert.
                     guard avformat_query_codec(outputFormatCtx.pointee.oformat, outputCodecID, FF_COMPLIANCE_NORMAL) > 0 else {
+                        continue
+                    }
+                    if inputStream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC != 0 {
+                        continue
+                    }
+                    // Het beeldspoor in het bestand krijgt de gegevens van het spoor dat echt speelt.
+                    if codecType == AVMEDIA_TYPE_VIDEO, let keyframeStream, i != keyframeStream {
+                        otherVideoStreams.append(i)
                         continue
                     }
                     if codecType == AVMEDIA_TYPE_AUDIO {
@@ -316,13 +344,13 @@ extension MEPlayerItem {
                         }
                     }
                     if let outStream = avformat_new_stream(outputFormatCtx, nil) {
-                        if codecType == AVMEDIA_TYPE_VIDEO {
-                            recordWaitingForVideoKeyframe = true
-                        }
                         streamMapping[i] = index
                         index += 1
                         avcodec_parameters_copy(outStream.pointee.codecpar, inputStream.pointee.codecpar)
                         outStream.pointee.codecpar.pointee.codec_id = outputCodecID
+                        if i == keyframeStream {
+                            outStream.pointee.codecpar.completeVideoParameters(from: keyframe)
+                        }
                         if inputStream.pointee.codecpar.pointee.codec_id == AV_CODEC_ID_HEVC {
                             outStream.pointee.codecpar.pointee.codec_tag = CMFormatDescription.MediaSubType.hevc.rawValue.bigEndian
                         } else {
@@ -332,14 +360,133 @@ extension MEPlayerItem {
                 }
             }
         }
+        if let videoIndex {
+            otherVideoStreams.forEach { streamMapping[$0] = videoIndex }
+        }
         avio_open(&(outputFormatCtx.pointee.pb), filename, AVIO_FLAG_WRITE)
         ret = avformat_write_header(outputFormatCtx, nil)
         guard ret >= 0 else {
             KSLog(NSError(errorCode: .formatWriteHeader, avErrorCode: ret))
-            avformat_close_input(&self.outputFormatCtx)
-            return
+            avio_closep(&outputFormatCtx.pointee.pb)
+            avformat_free_context(outputFormatCtx)
+            self.outputFormatCtx = nil
+            return false
         }
         outputPacket = av_packet_alloc()
+        return true
+    }
+
+    private func isVideoKeyframe(_ packet: UnsafeMutablePointer<AVPacket>) -> Bool {
+        guard packet.pointee.flags & AV_PKT_FLAG_KEY != 0,
+              let stream = formatCtx?.pointee.streams[Int(packet.pointee.stream_index)] else { return false }
+        return stream.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_VIDEO
+            && stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+    }
+
+    /// Komt er beeld dat in dit bestand past? Een albumhoes of een uitgezet spoor telt niet.
+    private func expectsVideo(in url: URL) -> Bool {
+        guard let formatCtx, let format = av_guess_format(nil, url.path, nil) else { return false }
+        return (0 ..< Int(formatCtx.pointee.nb_streams)).contains { index in
+            guard let stream = formatCtx.pointee.streams[index] else { return false }
+            return stream.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_VIDEO
+                && stream.pointee.discard != AVDISCARD_ALL
+                && stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+                && avformat_query_codec(format, stream.pointee.codecpar.pointee.codec_id, FF_COMPLIANCE_NORMAL) > 0
+        }
+    }
+
+    /// Houdt alles vanaf het laatste keyframe vast. Een keyframe dat te lang uitblijft kost geen
+    /// geheugen: boven de grens gaat alles weg tot het volgende. Alleen aanroepen met `recordLock`.
+    private func keepForRecord(packet: UnsafeMutablePointer<AVPacket>, isKeyframe: Bool) {
+        if isKeyframe {
+            clearRecordBacklog()
+        } else if recordBacklog.isEmpty {
+            return
+        }
+        recordBacklogSize += Int(packet.pointee.size)
+        guard recordBacklogSize <= Self.maxRecordBacklogSize, let copy = av_packet_clone(packet) else {
+            clearRecordBacklog()
+            return
+        }
+        recordBacklog.append(copy)
+    }
+
+    private func clearRecordBacklog() {
+        for packet in recordBacklog {
+            var packet: UnsafeMutablePointer<AVPacket>? = packet
+            av_packet_free(&packet)
+        }
+        recordBacklog.removeAll(keepingCapacity: true)
+        recordBacklogSize = 0
+    }
+
+    /// Na een sprong hoort wat bewaard is bij een andere plek in de tijd.
+    private func forgetRecordBacklog() {
+        recordLock.lock()
+        clearRecordBacklog()
+        recordLock.unlock()
+    }
+
+    /// Alleen aanroepen met `recordLock`.
+    private func record(packet: UnsafeMutablePointer<AVPacket>) {
+        let isKeyframe = isVideoKeyframe(packet)
+        if options.recordFromLastKeyframe {
+            keepForRecord(packet: packet, isKeyframe: isKeyframe)
+        }
+        // IMG_3409: 4,3 s, 0 keyframes en 0 decodeerbare frames; IMG_3410: 7,3 s, 1 keyframe en
+        // 110 frames. Wacht ook met audio tot het eerste video-keyframe, als er video is.
+        if let url = pendingRecordURL, isKeyframe || !expectsVideo(in: url) {
+            // Lukt het niet met dit keyframe, dan misschien met het volgende.
+            if openRecord(url: url, keyframe: packet) || !isKeyframe {
+                pendingRecordURL = nil
+            }
+        }
+        writeRecord(packet: packet)
+    }
+
+    /// Alleen aanroepen met `recordLock`.
+    private func writeRecord(packet: UnsafeMutablePointer<AVPacket>) {
+        let index = Int(packet.pointee.stream_index)
+        guard let outputFormatCtx, let formatCtx, let outputPacket,
+              let outputIndex = streamMapping[index],
+              let inputTb = formatCtx.pointee.streams[index]?.pointee.time_base,
+              let outputTb = outputFormatCtx.pointee.streams[outputIndex]?.pointee.time_base
+        else { return }
+        av_packet_ref(outputPacket, packet)
+        outputPacket.pointee.stream_index = Int32(outputIndex)
+        // Gemeten iPhone-opnames: Foto's toont geen miniatuur als de
+        // starttijd voorbij de duur ligt, ook wanneer er beeld is.
+        // Bestand   start_time   duur     Foto's
+        // IMG_3409  30,9 s       4,3 s    onbruikbaar
+        // IMG_3411   3,7 s       2,3 s    onbruikbaar
+        // IMG_3412  10,0 s       0,98 s   onbruikbaar
+        // IMG_3410   6,4 s       7,3 s    werkt
+        // IMG_3414   3,8 s       5,03 s   werkt
+        // Eén gedeeld beginpunt bewaart de synchronisatie tussen streams
+        // en het verschil tussen PTS en DTS, ook bij verschillende tijdbases.
+        // Int64.min is AV_NOPTS_VALUE en blijft ongewijzigd.
+        if recordTimestampOffset == nil {
+            let timestamps = [outputPacket.pointee.pts, outputPacket.pointee.dts]
+                .filter { $0 != Int64.min }
+            if let timestamp = timestamps.min() {
+                recordTimestampOffset = (timestamp, inputTb)
+            }
+        }
+        if let recordTimestampOffset {
+            let offset = av_rescale_q(recordTimestampOffset.timestamp, recordTimestampOffset.timeBase, inputTb)
+            if outputPacket.pointee.pts != Int64.min {
+                outputPacket.pointee.pts = max(0, outputPacket.pointee.pts - offset)
+            }
+            if outputPacket.pointee.dts != Int64.min {
+                outputPacket.pointee.dts = max(0, outputPacket.pointee.dts - offset)
+            }
+        }
+        av_packet_rescale_ts(outputPacket, inputTb, outputTb)
+        outputPacket.pointee.pos = -1
+        let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
+        if ret < 0 {
+            KSLog("can not av_interleaved_write_frame")
+        }
     }
 
     private func createCodec(formatCtx: UnsafeMutablePointer<AVFormatContext>) {
@@ -510,6 +657,7 @@ extension MEPlayerItem {
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
                 }
+                forgetRecordBacklog()
                 KSLog("seek to \(seekToTime) spend Time: \(CACurrentMediaTime() - seekStartTime)")
                 if state == .closed {
                     break
@@ -546,61 +694,7 @@ extension MEPlayerItem {
         }
         if readResult == 0 {
             recordLock.lock()
-            if let outputFormatCtx, let formatCtx {
-                let index = Int(corePacket.pointee.stream_index)
-                if let outputIndex = streamMapping[index],
-                   let inputTb = formatCtx.pointee.streams[index]?.pointee.time_base,
-                   let outputTb = outputFormatCtx.pointee.streams[outputIndex]?.pointee.time_base,
-                   let outputPacket
-                {
-                    // IMG_3409: 4,3 s, 0 keyframes en 0 decodeerbare frames; IMG_3410:
-                    // 7,3 s, 1 keyframe en 110 frames. Veranda heeft een interval van 4,7 s,
-                    // Chillroom van 5,0 s. Wacht ook met audio tot het eerste video-keyframe.
-                    if recordWaitingForVideoKeyframe,
-                       formatCtx.pointee.streams[index]?.pointee.codecpar.pointee.codec_type == AVMEDIA_TYPE_VIDEO,
-                       corePacket.pointee.flags & AV_PKT_FLAG_KEY != 0
-                    {
-                        recordWaitingForVideoKeyframe = false
-                    }
-                    if !recordWaitingForVideoKeyframe {
-                        av_packet_ref(outputPacket, corePacket)
-                        outputPacket.pointee.stream_index = Int32(outputIndex)
-                        // Gemeten iPhone-opnames: Foto's toont geen miniatuur als de
-                        // starttijd voorbij de duur ligt, ook wanneer er beeld is.
-                        // Bestand   start_time   duur     Foto's
-                        // IMG_3409  30,9 s       4,3 s    onbruikbaar
-                        // IMG_3411   3,7 s       2,3 s    onbruikbaar
-                        // IMG_3412  10,0 s       0,98 s   onbruikbaar
-                        // IMG_3410   6,4 s       7,3 s    werkt
-                        // IMG_3414   3,8 s       5,03 s   werkt
-                        // Eén gedeeld beginpunt bewaart de synchronisatie tussen streams
-                        // en het verschil tussen PTS en DTS, ook bij verschillende tijdbases.
-                        // Int64.min is AV_NOPTS_VALUE en blijft ongewijzigd.
-                        if recordTimestampOffset == nil {
-                            let timestamps = [outputPacket.pointee.pts, outputPacket.pointee.dts]
-                                .filter { $0 != Int64.min }
-                            if let timestamp = timestamps.min() {
-                                recordTimestampOffset = (timestamp, inputTb)
-                            }
-                        }
-                        if let recordTimestampOffset {
-                            let offset = av_rescale_q(recordTimestampOffset.timestamp, recordTimestampOffset.timeBase, inputTb)
-                            if outputPacket.pointee.pts != Int64.min {
-                                outputPacket.pointee.pts = max(0, outputPacket.pointee.pts - offset)
-                            }
-                            if outputPacket.pointee.dts != Int64.min {
-                                outputPacket.pointee.dts = max(0, outputPacket.pointee.dts - offset)
-                            }
-                        }
-                        av_packet_rescale_ts(outputPacket, inputTb, outputTb)
-                        outputPacket.pointee.pos = -1
-                        let ret = av_interleaved_write_frame(outputFormatCtx, outputPacket)
-                        if ret < 0 {
-                            KSLog("can not av_interleaved_write_frame")
-                        }
-                    }
-                }
-            }
+            record(packet: corePacket)
             recordLock.unlock()
             if corePacket.pointee.size <= 0 {
                 return 0
@@ -627,6 +721,7 @@ extension MEPlayerItem {
                 if options.isLoopPlay, allPlayerItemTracks.allSatisfy({ !$0.isLoopModel }) {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
+                    forgetRecordBacklog()
                 } else {
                     allPlayerItemTracks.forEach { $0.isEndOfFile = true }
                     state = .finished
@@ -701,6 +796,7 @@ extension MEPlayerItem: MediaPlayback {
             self.formatCtx?.pointee.interrupt_callback.opaque = nil
             self.formatCtx?.pointee.interrupt_callback.callback = nil
             avformat_close_input(&self.formatCtx)
+            self.forgetRecordBacklog()
             self.duration = 0
             self.closeOperation = nil
             self.operationQueue.cancelAllOperations()
@@ -725,12 +821,13 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     func stopRecord() {
-        // Bescherm de keyframe-status en pointers samen tegen gelijktijdig lezen en stoppen.
+        // Bescherm de status en pointers samen tegen gelijktijdig lezen en stoppen.
         recordLock.lock()
         defer { recordLock.unlock() }
         // Nil out shared pointers first so the read thread's
         // `if let outputFormatCtx` guard fails immediately and stops
         // calling av_interleaved_write_frame. Then safely write trailer.
+        pendingRecordURL = nil
         let ctx = outputFormatCtx
         outputFormatCtx = nil
         if let ctx {
@@ -761,6 +858,7 @@ extension MEPlayerItem: MediaPlayback {
             seekTime = time
             seekingCompletionHandler = completion
         }
+        forgetRecordBacklog()
         isAudioStalled = audioTrack == nil
     }
 }
